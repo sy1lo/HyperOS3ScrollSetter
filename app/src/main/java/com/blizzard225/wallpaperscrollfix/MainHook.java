@@ -54,6 +54,7 @@ public class MainHook extends XposedModule {
     static final String THEME_PKG = "com.android.thememanager";
     static final String AOD_PKG = "com.miui.aod";
     private static final String SYSTEM_UI_PKG = "com.android.systemui";
+    private static final String HOME_PKG = "com.miui.home";
     static final String TAG = "WallpaperScrollFix";
     static final String SCROLL_KEY = "pref_key_wallpaper_screen_scrolled_span";
     private static final String CHANNEL_ID = "wallpaper_scroll_fix";
@@ -236,6 +237,9 @@ public class MainHook extends XposedModule {
                 && SYSTEM_UI_PKG.equals(moduleProcessName)
                 && !WallpaperZoomFix.detectFoldOrTablet(cl)) {
             WallpaperAodOffsetFix.install(cl);
+        } else if (HOME_PKG.equals(pkg)
+                && HOME_PKG.equals(moduleProcessName)) {
+            HomeHostHook.install(cl);
         }
     }
 
@@ -249,6 +253,7 @@ public class MainHook extends XposedModule {
     public void onSystemServerStarting(@NonNull SystemServerStartingParam param) {
         log("hooked into system_server");
         WallpaperZoomFix.install(param.getClassLoader());
+        WallpaperOffsetSmoothFix.install(param.getClassLoader());
     }
 
     private void registerWallpaperControl(ClassLoader loader) {
