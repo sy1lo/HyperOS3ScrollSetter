@@ -2,9 +2,13 @@ package com.blizzard225.wallpaperscrollfix;
 
 import android.content.Context;
 import android.graphics.Rect;
+import android.opengl.GLES20;
+import android.os.Build;
 import android.util.Size;
+import android.view.WindowManager;
 
 import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -25,6 +29,12 @@ class WallpaperHostHook {
 
     private static final String WALLPAPER_CTRL_CLASS =
             "com.miui.miwallpaper.manager.WallpaperServiceController";
+    private static volatile float sLastDesktopXOffset = 0f;
+    private static volatile boolean sLoggedScalePivot = false;
+    private static volatile long sPreUnlockElapsedMs = 0L;
+    private static volatile boolean sInPreUnlockCall = false;
+    private static volatile boolean sPreUnlockAlphaFinished = false;
+    private static volatile boolean sRemoteCbPending = false;
 
     private WallpaperHostHook() {
     }
@@ -127,6 +137,344 @@ class WallpaperHostHook {
         } catch (Throwable t) {
             MainHook.logError("Hook setDesktopWallpaperShowWhenLocked failed", t);
         }
+
+        // Allow our own lockscreen depth apply (effectId=20000) past packageSupportDepth whitelist
+        try {
+            Method m = XH.findMethodExact(
+                    XH.findClass("com.miui.miwallpaper.utils.EffectUtils", cl),
+                    "packageSupportDepth", String.class);
+            xp.hook(m).intercept(chain -> {
+                String pkg = (String) chain.getArg(0);
+                if (LockscreenDepthApplier.sPendingDepthApply
+                        || MainHook.WALLPAPER_PKG.equals(pkg)
+                        || MainHook.SETTER_PKG.equals(pkg)) {
+                    return true;
+                }
+                return chain.proceed();
+            });
+            MainHook.log("Hook EffectUtils.packageSupportDepth OK");
+        } catch (Throwable t) {
+            MainHook.logError("Hook EffectUtils.packageSupportDepth failed", t);
+        }
+
+        // Re-enable desktop unlock scale animation even when scroll-with-screen is on
+        try {
+            Method m = XH.findMethodExact(
+                    XH.findClass(
+                            "com.miui.miwallpaper.wallpaperservice.impl.desktop.DesktopImageEngineImpl",
+                            cl),
+                    "noNeedScaleAnim");
+            xp.hook(m).intercept(chain -> false);
+            MainHook.log("Hook DesktopImageEngineImpl.noNeedScaleAnim OK");
+        } catch (Throwable t) {
+            MainHook.logError("Hook DesktopImageEngineImpl.noNeedScaleAnim failed", t);
+        }
+
+        hookDesktopUnlockScalePivot(cl);
+        hookFastLitUnlockReveal(cl);
+        hookPreKickLitUnlock(cl);
+        hookDesktopEglKeepAlive(cl);
+    }
+
+    /**
+     * Keep DesktopImageEngineImpl's EGL context/surface and 5120x2772 texture/buffers alive
+     * across screen locks (skips the 1s idle scheduleFinishRendering teardown). Eliminates
+     * the 50-80ms recreate + texture re-upload + GraphicBuffer reallocation stall on unlock;
+     * onWallpaperRedraw / onSurfaceRedrawNeeded / onEngineDestroyed still release EGL normally.
+     */
+    private static void hookDesktopEglKeepAlive(ClassLoader cl) {
+        XposedInterface xp = MainHook.xposed();
+        try {
+            Class<?> baseEngine = XH.findClass(
+                    "com.miui.miwallpaper.wallpaperservice.impl.ImageEngineImpl", cl);
+            Class<?> desktopEngine = XH.findClass(
+                    "com.miui.miwallpaper.wallpaperservice.impl.desktop.DesktopImageEngineImpl",
+                    cl);
+            Method mSchedule = XH.findMethodExact(
+                    baseEngine, "scheduleFinishRendering", boolean.class);
+            final boolean[] logged = {false};
+            xp.hook(mSchedule).intercept(chain -> {
+                if (desktopEngine.isInstance(chain.getThisObject())) {
+                    if (!logged[0]) {
+                        logged[0] = true;
+                        MainHook.log("[DesktopEglKeepAlive]: kept desktop EGL across idle/lock");
+                    }
+                    return null;
+                }
+                return chain.proceed();
+            });
+            MainHook.log("Hook DesktopEglKeepAlive OK");
+        } catch (Throwable t) {
+            MainHook.logError("Hook DesktopEglKeepAlive failed", t);
+        }
+    }
+
+    /**
+     * On lit-screen unlock, ImageWallpaper becomes visible (+3~11ms after biometric auth,
+     * ~20-30ms before Launcher.onResume), but SystemUI delays hideKeyguardWallpaper until
+     * onTransitionReady (+41~58ms). Pre-kick hideKeyguardWallpaper(true, 1) as soon as
+     * ImageWallpaper turns visible while keyguard is locked and screen is on, then suppress
+     * the duplicate system call so scale/blur/fade never restart.
+     */
+    private static void hookPreKickLitUnlock(ClassLoader cl) {
+        XposedInterface xp = MainHook.xposed();
+        try {
+            Class<?> wscCls = XH.findClass(WALLPAPER_CTRL_CLASS, cl);
+            Method mGetInstance = XH.findMethodExact(wscCls, "getInstance");
+            Method mIsLocked = XH.findMethodExact(wscCls, "isKeyguardLocked");
+            Method mIsScreenOn = XH.findMethodExact(wscCls, "isScreenOn");
+            Method mHide = XH.findMethodExact(wscCls, "hideKeyguardWallpaper",
+                    boolean.class, int.class);
+            Method mShow = XH.findMethodExact(wscCls, "showKeyguardWallpaper",
+                    boolean.class, int.class);
+            Method mRemoteDone = XH.findMethodExact(wscCls, "onRemoteAnimationFinished");
+
+            Class<?> engineCls = XH.findClass(
+                    "com.miui.miwallpaper.wallpaperservice.UniversalWallpaper$UniversalEngine", cl);
+            Field fEngineService = findFieldRecursive(engineCls, "mEngineService");
+            Method mOnVis = XH.findMethodExact(engineCls, "onVisibilityChanged", boolean.class);
+            final String desktopEngineName =
+                    "com.miui.miwallpaper.wallpaperservice.impl.desktop.DesktopImageEngineImpl";
+
+            xp.hook(mOnVis).intercept(chain -> {
+                Object ret = chain.proceed();
+                try {
+                    boolean visible = (Boolean) chain.getArg(0);
+                    if (!visible) {
+                        return ret;
+                    }
+                    Object svc = fEngineService.get(chain.getThisObject());
+                    if (svc == null || !desktopEngineName.equals(svc.getClass().getName())) {
+                        return ret;
+                    }
+                    Object wsc = mGetInstance.invoke(null);
+                    if (wsc == null) {
+                        return ret;
+                    }
+                    boolean locked = Boolean.TRUE.equals(mIsLocked.invoke(wsc));
+                    boolean screenOn = Boolean.TRUE.equals(mIsScreenOn.invoke(wsc));
+                    if (!locked || !screenOn) {
+                        return ret;
+                    }
+                    long now = android.os.SystemClock.elapsedRealtime();
+                    if (sPreUnlockElapsedMs != 0L && now - sPreUnlockElapsedMs < 350L) {
+                        return ret;
+                    }
+                    sPreUnlockElapsedMs = now;
+                    sPreUnlockAlphaFinished = false;
+                    sRemoteCbPending = false;
+                    sInPreUnlockCall = true;
+                    try {
+                        MainHook.log("[PreUnlock]: kick hideKeyguardWallpaper(true, 1) on vis=true");
+                        mHide.invoke(wsc, Boolean.TRUE, 1);
+                    } finally {
+                        sInPreUnlockCall = false;
+                    }
+                } catch (Throwable t) {
+                    MainHook.logError("[PreUnlock]: onVisibilityChanged kick failed", t);
+                }
+                return ret;
+            });
+
+            xp.hook(mHide).intercept(chain -> {
+                try {
+                    if (!sInPreUnlockCall) {
+                        boolean anim = (Boolean) chain.getArg(0);
+                        int mode = (Integer) chain.getArg(1);
+                        long preTs = sPreUnlockElapsedMs;
+                        long now = android.os.SystemClock.elapsedRealtime();
+                        if (anim && mode == 1 && preTs != 0L && now - preTs < 350L) {
+                            if (sPreUnlockAlphaFinished) {
+                                sPreUnlockElapsedMs = 0L;
+                                sPreUnlockAlphaFinished = false;
+                                sRemoteCbPending = false;
+                                MainHook.log("[PreUnlock]: late dup -> onRemoteAnimationFinished");
+                                mRemoteDone.invoke(chain.getThisObject());
+                            } else {
+                                sRemoteCbPending = true;
+                                MainHook.log("[PreUnlock]: suppressed dup hideKeyguardWallpaper dt="
+                                        + (now - preTs) + "ms");
+                            }
+                            return null;
+                        }
+                        sPreUnlockElapsedMs = 0L;
+                        sPreUnlockAlphaFinished = false;
+                        sRemoteCbPending = false;
+                    }
+                } catch (Throwable ignored) {
+                }
+                return chain.proceed();
+            });
+
+            xp.hook(mShow).intercept(chain -> {
+                sPreUnlockElapsedMs = 0L;
+                sPreUnlockAlphaFinished = false;
+                sRemoteCbPending = false;
+                return chain.proceed();
+            });
+
+            Class<?> animCls = XH.findClass(
+                    "com.miui.miwallpaper.animation.KeyguardUnlockIAnimationRenderer", cl);
+            Method mAnimEnd = XH.findMethodExact(animCls, "onAnimationEndOrCancel");
+            xp.hook(mAnimEnd).intercept(chain -> {
+                if (sPreUnlockElapsedMs != 0L && !sRemoteCbPending) {
+                    sPreUnlockAlphaFinished = true;
+                }
+                return chain.proceed();
+            });
+            MainHook.log("Hook PreKickLitUnlock OK");
+        } catch (Throwable t) {
+            MainHook.logError("Hook PreKickLitUnlock failed", t);
+        }
+    }
+
+    /**
+     * On lit-screen unlock with different lock/desktop wallpapers (e.g. lock pool),
+     * KeyguardUnlockIAnimationRenderer fades the keyguard wallpaper out over 280/350ms
+     * after Launcher has already started, hiding the start of the desktop unlock zoom.
+     * Speed up only the mode=1 alpha fade so the desktop wallpaper reveals promptly.
+     */
+    private static void hookFastLitUnlockReveal(ClassLoader cl) {
+        XposedInterface xp = MainHook.xposed();
+        try {
+            Class<?> animCls = XH.findClass(
+                    "com.miui.miwallpaper.animation.KeyguardUnlockIAnimationRenderer", cl);
+            Field fAlphaDuration = findFieldRecursive(animCls, "mAlphaDuration");
+            Field fAlphaAnimator = findFieldRecursive(animCls, "mAlphaAnimator");
+            final int targetDurationMs = 110;
+            final android.view.animation.DecelerateInterpolator fastOut =
+                    new android.view.animation.DecelerateInterpolator(2.0f);
+            Method mUpdateDur = XH.findMethodExact(animCls, "updateAlphaAnimationDuration");
+            xp.hook(mUpdateDur).intercept(chain -> {
+                Object ret = chain.proceed();
+                try {
+                    Object self = chain.getThisObject();
+                    fAlphaDuration.setInt(self, targetDurationMs);
+                    Object animator = fAlphaAnimator.get(self);
+                    if (animator instanceof android.animation.ValueAnimator) {
+                        ((android.animation.ValueAnimator) animator).setInterpolator(fastOut);
+                    }
+                    MainHook.log("[UnlockReveal]: mode=1 alphaDuration=" + targetDurationMs + "ms");
+                } catch (Throwable ignored) {
+                }
+                return ret;
+            });
+            MainHook.log("Hook KeyguardUnlockIAnimationRenderer.updateAlphaAnimationDuration OK");
+        } catch (Throwable t) {
+            MainHook.logError(
+                    "Hook KeyguardUnlockIAnimationRenderer.updateAlphaAnimationDuration failed", t);
+        }
+    }
+
+    /**
+     * Keep unlock scale animation anchored at the current visible screen center instead of
+     * the full super-wide surface center (prevents sideways slide on 3-page wallpapers).
+     */
+    private static void hookDesktopUnlockScalePivot(ClassLoader cl) {
+        XposedInterface xp = MainHook.xposed();
+        try {
+            Method onOffsets = XH.findMethodExact(
+                    XH.findClass(
+                            "com.miui.miwallpaper.wallpaperservice.impl.desktop.DesktopImageEngineImpl",
+                            cl),
+                    "onOffsetsChanged",
+                    float.class, float.class, float.class, float.class, int.class, int.class);
+            xp.hook(onOffsets).intercept(chain -> {
+                float xOffset = (Float) chain.getArg(0);
+                if (Float.isFinite(xOffset)) {
+                    sLastDesktopXOffset = Math.max(0f, Math.min(1f, xOffset));
+                }
+                return chain.proceed();
+            });
+            MainHook.log("Hook DesktopImageEngineImpl.onOffsetsChanged OK");
+        } catch (Throwable t) {
+            MainHook.logError("Hook DesktopImageEngineImpl.onOffsetsChanged failed", t);
+        }
+
+        try {
+            Class<?> rendererCls = XH.findClass(
+                    "com.miui.miwallpaper.container.openGL.DesktopAnimImageWallpaperRenderer", cl);
+            Field fScaling = findFieldRecursive(rendererCls, "mWallpaperScaling");
+            Field fReset = findFieldRecursive(rendererCls, "mIsResetScale");
+            Field fScaleVal = findFieldRecursive(rendererCls, "mScaleValue");
+            Field fSurfaceRect = findFieldRecursive(rendererCls, "mSurfaceSize");
+            Field fContext = findFieldRecursive(rendererCls, "mContext");
+            Method setViewport = XH.findMethodExact(rendererCls, "setGLViewport");
+            xp.hook(setViewport).intercept(chain -> {
+                try {
+                    Object self = chain.getThisObject();
+                    boolean scaling = fScaling.getBoolean(self);
+                    boolean reset = fReset.getBoolean(self);
+                    float scaleValue = fScaleVal.getFloat(self);
+                    if (!scaling && !reset && scaleValue == 1.0f) {
+                        sLoggedScalePivot = false;
+                        return chain.proceed();
+                    }
+                    Rect rect = (Rect) fSurfaceRect.get(self);
+                    Context ctx = (Context) fContext.get(self);
+                    if (rect == null || ctx == null) {
+                        return chain.proceed();
+                    }
+                    int w = rect.width();
+                    int h = rect.height();
+                    int screenW = currentDisplayWidth(ctx, w);
+                    if (w <= screenW + 1) {
+                        return chain.proceed();
+                    }
+                    if (reset) {
+                        fReset.setBoolean(self, false);
+                    }
+                    float scale = (1.0f - scaleValue) + scaleValue * 1.2f;
+                    float xOff = sLastDesktopXOffset;
+                    float cx = xOff * (w - screenW) + screenW * 0.5f;
+                    float cy = h * 0.5f;
+                    int vx = Math.round(rect.left + cx * (1.0f - scale));
+                    int vy = Math.round(rect.top + cy * (1.0f - scale));
+                    int vw = Math.round(w * scale);
+                    int vh = Math.round(h * scale);
+                    GLES20.glViewport(vx, vy, vw, vh);
+                    if (!sLoggedScalePivot) {
+                        sLoggedScalePivot = true;
+                        MainHook.log("[UnlockScale]: w=" + w + " h=" + h + " screenW=" + screenW
+                                + " xOff=" + xOff + " scale=" + scale + " vx=" + vx + " vy=" + vy);
+                    }
+                    return null;
+                } catch (Throwable t) {
+                    return chain.proceed();
+                }
+            });
+            MainHook.log("Hook DesktopAnimImageWallpaperRenderer.setGLViewport OK");
+        } catch (Throwable t) {
+            MainHook.logError("Hook DesktopAnimImageWallpaperRenderer.setGLViewport failed", t);
+        }
+    }
+
+    private static Field findFieldRecursive(Class<?> cls, String name) throws NoSuchFieldException {
+        Class<?> cur = cls;
+        while (cur != null) {
+            try {
+                Field f = cur.getDeclaredField(name);
+                f.setAccessible(true);
+                return f;
+            } catch (NoSuchFieldException ignored) {
+                cur = cur.getSuperclass();
+            }
+        }
+        throw new NoSuchFieldException(name + " in " + cls.getName());
+    }
+
+    private static int currentDisplayWidth(Context context, int fallback) {
+        try {
+            WindowManager wm = context.getSystemService(WindowManager.class);
+            if (wm != null && Build.VERSION.SDK_INT >= 30) {
+                int w = wm.getMaximumWindowMetrics().getBounds().width();
+                if (w > 0) {
+                    return w;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return fallback;
     }
 
     // ================================================================
