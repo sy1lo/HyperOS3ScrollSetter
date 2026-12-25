@@ -8,4 +8,8 @@
     <cache-path
         name="video_apply"
         path="video_apply/" />
+    <!-- 锁屏壁纸池图片同步至 com.miui.miwallpaper -->
+    <files-path
+        name="lock_pool"
+        path="lock_pool/" />
 </paths>

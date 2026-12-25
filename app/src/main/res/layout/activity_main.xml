@@ -72,6 +72,9 @@
             <!-- ③ 应用壁纸卡片（未选择壁纸时隐藏，选择后按类型出内容） -->
             <include layout="@layout/card_apply_wallpaper" />
 
+            <!-- 锁屏壁纸随机轮换卡片（模块激活时可见） -->
+            <include layout="@layout/card_lock_pool" />
+
             <!-- ④ 随屏滚动卡片（模块激活时隐藏：宿主 hook 常开无需手动设置） -->
             <include layout="@layout/card_wallpaper_scroll" />
 
