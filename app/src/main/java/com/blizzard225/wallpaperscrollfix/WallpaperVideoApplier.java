@@ -72,6 +72,10 @@ public final class WallpaperVideoApplier {
                             "setMiuiVideoWallpaper 返回 false（服务未就绪或路径表为空）");
                 }
                 verifyVideoApplied(mgr, which);
+                if (which == 2) {
+                    LockscreenDepthApplier.clearDepth(context);
+                    LockWallpaperPoolHost.onManualLockscreenApplied(context);
+                }
                 sendResult(context, which, true, null);
             } catch (Throwable t) {
                 MainHook.log("[VideoApply]: failed: " + t

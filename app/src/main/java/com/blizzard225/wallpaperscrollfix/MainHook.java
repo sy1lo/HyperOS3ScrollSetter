@@ -311,6 +311,7 @@ public class MainHook extends XposedModule {
             return;
         }
         try {
+            LockWallpaperPoolHost.init(context);
             IntentFilter filter = new IntentFilter();
             filter.addAction(ACTION_APPLY_WALLPAPER_MODE);
             filter.addAction(ACTION_APPLY_WALLPAPER_VIDEO);
@@ -318,6 +319,12 @@ public class MainHook extends XposedModule {
             filter.addAction(ACTION_UPDATE_FORCE_EFFECT);
             filter.addAction(ACTION_UPDATE_BLUR_RADIUS);
             filter.addAction(ACTION_QUERY_WALLPAPER_STATE);
+            filter.addAction(LockWallpaperPoolHost.ACTION_ADD);
+            filter.addAction(LockWallpaperPoolHost.ACTION_REMOVE);
+            filter.addAction(LockWallpaperPoolHost.ACTION_CONFIG);
+            filter.addAction(LockWallpaperPoolHost.ACTION_NEXT);
+            filter.addAction(LockWallpaperPoolHost.ACTION_EXTRACT);
+            filter.addAction(LockWallpaperPoolHost.ACTION_QUERY);
             BroadcastReceiver receiver = new BroadcastReceiver() {
                 @Override
                 public void onReceive(Context ctx, Intent intent) {
@@ -326,6 +333,8 @@ public class MainHook extends XposedModule {
                         WallpaperDarkApplier.apply(context, intent);
                     } else if (ACTION_APPLY_WALLPAPER_VIDEO.equals(action)) {
                         WallpaperVideoApplier.apply(context, intent);
+                    } else if (LockWallpaperPoolHost.isPoolAction(action)) {
+                        LockWallpaperPoolHost.handleBroadcast(context, intent);
                     } else if (ACTION_RESTART_WALLPAPER.equals(action)) {
                         log("[Restart]: suicide for rebirth (pid=" + Process.myPid() + ")");
                         Process.killProcess(Process.myPid());
@@ -350,6 +359,30 @@ public class MainHook extends XposedModule {
                 context.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED);
             } else {
                 context.registerReceiver(receiver, filter);
+            }
+            // ACTION_SCREEN_ON / ACTION_SCREEN_OFF are protected broadcasts; pair with DisplayListener.
+            IntentFilter screenFilter = new IntentFilter();
+            screenFilter.addAction(Intent.ACTION_SCREEN_ON);
+            screenFilter.addAction(Intent.ACTION_SCREEN_OFF);
+            BroadcastReceiver screenReceiver = new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context ctx, Intent intent) {
+                    if (Boolean.TRUE.equals(sWallpaperHostOs4)) {
+                        return;
+                    }
+                    String action = intent.getAction();
+                    if (Intent.ACTION_SCREEN_ON.equals(action)) {
+                        LockWallpaperPoolHost.onScreenOn(context);
+                    } else if (Intent.ACTION_SCREEN_OFF.equals(action)) {
+                        LockWallpaperPoolHost.onScreenOff(context);
+                    }
+                }
+            };
+            if (Build.VERSION.SDK_INT >= 33) {
+                context.registerReceiver(screenReceiver, screenFilter,
+                        Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                context.registerReceiver(screenReceiver, screenFilter);
             }
             hostReceiverRegistered = true;
             log("registerHostReceivers OK");

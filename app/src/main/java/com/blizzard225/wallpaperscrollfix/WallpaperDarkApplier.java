@@ -83,13 +83,14 @@ public final class WallpaperDarkApplier {
         final String requestId = intent.getStringExtra(IMAGE_REQUEST_ID);
         // setter app 单壁纸模式：仅 image 路径，当前为深浅对时也彻底替换（不保留旧深色文件）
         final boolean forceImage = intent.getBooleanExtra("force_image", false);
+        final boolean depthEnabled = intent.getBooleanExtra("depth_enabled", false);
         if (context == null || (requestId == null && (which <= 0 || mask <= 0))) {
             return;
         }
         final boolean combinedImage = forceImage && which == WHICH_BOTH && mask == MASK_LIGHT
-                && MainHook.sForceEffectEnabled;
+                && MainHook.sForceEffectEnabled && !depthEnabled;
         MainHook.log(TAG + "[DarkApply]: received which=" + which + " mask=" + mask
-                + " forceImage=" + forceImage
+                + " forceImage=" + forceImage + " depthEnabled=" + depthEnabled
                 + " light=" + (lightUri != null) + " dark=" + (darkUri != null)
                 + " requestId=" + requestId);
         APPLY_EXECUTOR.execute(() -> {
@@ -107,13 +108,13 @@ public final class WallpaperDarkApplier {
                         MainHook.MIUI_MGR_CLASS, context.getClassLoader());
                 Object mgr = ensureManagerReady(context, mgrClass);
                 WallpaperDarkApplier applier = new WallpaperDarkApplier(context, mgr);
-                applier.applyRequest(which, mask, lightUri, darkUri, combinedImage,
-                        forceImage, requestId);
-                result = new ApplyResult(true, null);
+                String depthHint = applier.applyRequest(which, mask, lightUri, darkUri,
+                        combinedImage, forceImage, depthEnabled, requestId);
+                result = new ApplyResult(true, null, depthHint);
             } catch (Throwable t) {
                 MainHook.log(TAG + "[DarkApply]: failed: " + t
                         + "\n" + android.util.Log.getStackTraceString(t));
-                result = new ApplyResult(false, t.getMessage());
+                result = new ApplyResult(false, t.getMessage(), null);
             }
             if (requestId != null) {
                 COMPLETED.put(requestId, result);
@@ -144,13 +145,16 @@ public final class WallpaperDarkApplier {
             if (outcome.error() != null) {
                 result.putExtra("error", outcome.error());
             }
+            if (outcome.depthHint() != null) {
+                result.putExtra("depth_hint", outcome.depthHint());
+            }
             context.sendBroadcast(result);
         } catch (Throwable t) {
             MainHook.log(TAG + "[DarkApply]: sendResult failed: " + t);
         }
     }
 
-    private record ApplyResult(boolean success, String error) {}
+    private record ApplyResult(boolean success, String error, String depthHint) {}
 
     /**
      * initSync 等 3.5s 超时后仍会返回实例（mService 可能为 null，后续 set* 全部
@@ -185,12 +189,19 @@ public final class WallpaperDarkApplier {
         return mgr;
     }
 
-    private void applyRequest(int which, int mask, String lightUri, String darkUri,
-            boolean combinedImage, boolean forceImage, String requestId) throws Exception {
+    private String applyRequest(int which, int mask, String lightUri, String darkUri,
+            boolean combinedImage, boolean forceImage, boolean depthEnabled, String requestId)
+            throws Exception {
         boolean wantDark = (mask & MASK_DARK) != 0;
         boolean wantLight = !wantDark || (mask & MASK_LIGHT) != 0;
+        boolean touchLock = (which & WHICH_LOCK) != 0;
+        boolean tryDepth = touchLock && depthEnabled && forceImage && !wantDark
+                && !Boolean.TRUE.equals(MainHook.sWallpaperHostOs4);
         Bitmap light = null;
         Bitmap dark = null;
+        File depthSrc = null;
+        File depthOut = null;
+        String depthHint = null;
         try {
             if (wantLight || (requestId == null && lightUri != null)) {
                 light = requestId == null ? decodeUri(lightUri)
@@ -206,25 +217,61 @@ public final class WallpaperDarkApplier {
                     throw new IllegalStateException("深色图片解码失败");
                 }
             }
+            boolean depthReady = false;
+            if (tryDepth && light != null) {
+                depthSrc = new File(mContext.getCacheDir(), "ws_manual_depth_src.png");
+                depthOut = new File(mContext.getCacheDir(), "ws_manual_depth_out.webp");
+                try (java.io.FileOutputStream fos = new java.io.FileOutputStream(depthSrc)) {
+                    light.compress(Bitmap.CompressFormat.PNG, 100, fos);
+                    fos.flush();
+                }
+                LockscreenDepthApplier.ExtractResult er = LockscreenDepthApplier.extractSubject(
+                        mContext, depthSrc, depthOut, System.currentTimeMillis());
+                if (er.ok && er.hasSubject && depthOut.exists() && depthOut.length() > 0) {
+                    depthReady = true;
+                } else if (!er.ok) {
+                    MainHook.log(TAG + "[DarkApply]: depth extract fallback: " + er.error);
+                    depthHint = "景深提取不可用，已按普通静态锁屏设置";
+                } else {
+                    depthHint = "未检测到主体，已按普通静态锁屏设置";
+                }
+            }
             // Decode both selected files before either target can be modified.
             if (combinedImage) {
                 applyCombinedImage(light);
             } else if ((which & WHICH_BOTH) == WHICH_BOTH) {
-                applyOne(WHICH_HOME, light, dark, forceImage);
-                applyOne(WHICH_LOCK, light, dark, forceImage);
+                applyOne(WHICH_HOME, light, dark, forceImage, false);
+                applyOne(WHICH_LOCK, light, dark, forceImage, depthReady);
             } else {
-                applyOne(which, light, dark, forceImage);
+                applyOne(which, light, dark, forceImage, depthReady);
             }
+            if (touchLock) {
+                if (depthReady) {
+                    if (LockscreenDepthApplier.applyDepth(mContext, depthOut, "manual")) {
+                        depthHint = "已启用锁屏景深";
+                    } else {
+                        LockscreenDepthApplier.clearDepth(mContext);
+                        depthHint = "景深应用失败，已按普通静态锁屏设置";
+                    }
+                } else {
+                    LockscreenDepthApplier.clearDepth(mContext);
+                }
+                LockWallpaperPoolHost.onManualLockscreenApplied(mContext);
+            }
+            return depthHint;
         } finally {
+            if (depthSrc != null) depthSrc.delete();
+            if (depthOut != null) depthOut.delete();
             if (light != null) light.recycle();
             if (dark != null) dark.recycle();
         }
     }
 
-    private void applyOne(int which, Bitmap light, Bitmap dark, boolean forceImage) throws Exception {
+    private void applyOne(int which, Bitmap light, Bitmap dark, boolean forceImage,
+            boolean supportMatting) throws Exception {
         String type = currentType(which);
         MainHook.log(TAG + "[DarkApply]: which=" + which + " currentType=" + type
-                + " forceImage=" + forceImage);
+                + " forceImage=" + forceImage + " matting=" + supportMatting);
         if (dark != null) {
             Bitmap existing = light == null ? decodeCurrentFile(which, type, false) : null;
             Bitmap pairedLight = light != null ? light : existing != null ? existing : dark;
@@ -244,7 +291,10 @@ public final class WallpaperDarkApplier {
                 if (darkExisting != null) darkExisting.recycle();
             }
         } else {
-            setImageNoDarken(light, which, -1, -1);
+            int effectId = (which == WHICH_LOCK && !Boolean.TRUE.equals(MainHook.sWallpaperHostOs4))
+                    ? (supportMatting ? LockscreenDepthApplier.MAGIC_TYPE_DEPTH : 0)
+                    : -1;
+            setImageNoDarken(light, which, effectId, -1, supportMatting);
         }
     }
 
@@ -263,7 +313,7 @@ public final class WallpaperDarkApplier {
         int homeEffect = readEffectId(WHICH_HOME);
         int lockEffect = readEffectId(WHICH_LOCK);
         int commonEffect = homeEffect == lockEffect ? homeEffect : -1;
-        setImageNoDarken(light, WHICH_BOTH, commonEffect, readCommonBlur());
+        setImageNoDarken(light, WHICH_BOTH, commonEffect, readCommonBlur(), false);
     }
 
     private int readEffectId(int which) {
@@ -312,9 +362,15 @@ public final class WallpaperDarkApplier {
      * f2251m=false → uDarken 恒 false，DataXML 持久化跨重启）。
      * 返回码：0 成功 / 1002 服务未就绪 / 1004 参数 / 1005 写盘 / 1009 空 map / 1003 异常被吞。
      */
-    private void setImageNoDarken(Bitmap light, int which, int effectId, int blurMode) throws Exception {
+    private void setImageNoDarken(Bitmap light, int which, int effectId, int blurMode,
+            boolean supportMatting) throws Exception {
+        setImageNoDarken(mMgr, light, which, effectId, blurMode, supportMatting);
+    }
+
+    static void setImageNoDarken(Object mgr, Bitmap light, int which, int effectId, int blurMode,
+            boolean supportMatting) throws Exception {
         java.lang.reflect.Method m = null;
-        for (java.lang.reflect.Method candidate : mMgr.getClass().getDeclaredMethods()) {
+        for (java.lang.reflect.Method candidate : mgr.getClass().getDeclaredMethods()) {
             if (candidate.getName().equals("setWallpaper") && candidate.getParameterCount() == 21) {
                 m = candidate;
                 break;
@@ -329,7 +385,7 @@ public final class WallpaperDarkApplier {
             Object def = XH.getStaticObjectField(
                     XH.findClass(
                             "com.miui.miwallpaper.MiuiWallpaperManager$WallpaperApplierBuilder",
-                            mMgr.getClass().getClassLoader()),
+                            mgr.getClass().getClassLoader()),
                     "DEFAULT_CLOCK_TYPE_INFO");
             if (def instanceof int[]) {
                 clockTypeInfo = def;
@@ -339,18 +395,31 @@ public final class WallpaperDarkApplier {
         // (which, type, 浅, 深, comp, videoPath, content, isVideoLoop, carousel,
         //  supportDark, effectId, blurState, supportMatting, clockStyleType,
         //  clockTypeInfo, originW, originH, linkage, doodleStatus, sensorParams, allKeyFrame)
-        Object result = m.invoke(mMgr,
-                which, "image", light, null,
-                null, null, null,
-                Boolean.FALSE, Boolean.TRUE,
-                Boolean.FALSE,
-                effectId, blurMode,
-                Boolean.FALSE,
-                null, clockTypeInfo,
-                0, 0,
-                null, -1, null, -1);
+        Object result;
+        boolean setDepthGuard = which == WHICH_LOCK && supportMatting
+                && effectId == LockscreenDepthApplier.MAGIC_TYPE_DEPTH;
+        if (setDepthGuard) {
+            LockscreenDepthApplier.sPendingDepthApply = true;
+        }
+        try {
+            result = m.invoke(mgr,
+                    which, "image", light, null,
+                    null, null, null,
+                    Boolean.FALSE, Boolean.TRUE,
+                    Boolean.FALSE,
+                    effectId, blurMode,
+                    supportMatting,
+                    null, clockTypeInfo,
+                    0, 0,
+                    null, -1, null, -1);
+        } finally {
+            if (setDepthGuard) {
+                LockscreenDepthApplier.sPendingDepthApply = false;
+            }
+        }
         MainHook.log(TAG + "[DarkApply]: setImageNoDarken which=" + which
-                + " effectId=" + effectId + " blur=" + blurMode + " -> " + result);
+                + " effectId=" + effectId + " blur=" + blurMode
+                + " matting=" + supportMatting + " -> " + result);
         if (!(result instanceof Integer) || (Integer) result != 0) {
             throw new IllegalStateException("setWallpaper 返回 " + result + "（非 0 即失败）");
         }

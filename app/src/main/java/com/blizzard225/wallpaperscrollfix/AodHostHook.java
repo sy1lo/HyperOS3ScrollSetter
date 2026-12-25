@@ -24,6 +24,7 @@ class AodHostHook {
         hookAodEditorApplication(cl);
         hookAodTemplateApiCrop(cl);
         hookAodApplyWallpaper(cl);
+        AodSubjectExtractor.install(cl);
     }
 
     private static void hookAodEditorApplication(ClassLoader cl) {
