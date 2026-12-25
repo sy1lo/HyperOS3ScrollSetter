@@ -30,6 +30,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var modeController: ModeWallpaperController
     private lateinit var shizukuController: ShizukuModuleController
     private lateinit var effectController: EffectCardController
+    private lateinit var lockPoolCardController: LockPoolCardController
     private lateinit var hostConfig: HostSystemConfig
     private lateinit var btnRestartWallpaper: MaterialButton
     private val onModuleConnectionChanged: (XposedService?) -> Unit = { service ->
@@ -96,6 +97,7 @@ class MainActivity : AppCompatActivity() {
             this,
             { shizukuController.activation },
             { modeController.isVideoMode })
+        lockPoolCardController = LockPoolCardController(this) { shizukuController.moduleActive }
         hostConfig = HostSystemConfig(this) { shizukuController.moduleActive }
         // 选片状态变化（选了视频/切回图片）联动效果卡隐藏/恢复
         modeController.onSelectionChanged = { effectController.onSelectionChanged() }
@@ -106,6 +108,7 @@ class MainActivity : AppCompatActivity() {
         shizukuController.setup()
         hostConfig.setup()
         effectController.setup()
+        lockPoolCardController.setup()
         modeController.setup()
 
         btnRestartWallpaper.setOnClickListener { restartWallpaper() }
@@ -128,7 +131,10 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         shizukuController.refresh()
-        if (shizukuController.moduleActive) effectController.refresh()
+        if (shizukuController.moduleActive) {
+            effectController.refresh()
+            lockPoolCardController.refresh()
+        }
     }
 
     /**
@@ -156,6 +162,7 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
         modeController.teardown()
         effectController.teardown()
+        lockPoolCardController.teardown()
         shizukuController.teardown()
         hostConfig.teardown()
     }
@@ -164,6 +171,7 @@ class MainActivity : AppCompatActivity() {
     private fun onStatusApplied() {
         hostConfig.applyVisibility()
         modeController.updateModeUiVisibility()
+        lockPoolCardController.applyVisibility()
         effectController.refresh()
         updateRestartButton()
     }

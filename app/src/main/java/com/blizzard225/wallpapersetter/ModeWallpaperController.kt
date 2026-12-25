@@ -52,6 +52,8 @@ class ModeWallpaperController(
         private const val IMAGE_REQUEST_TIMEOUT_MS = 60_000L
         private const val ANTI_DARKEN_PREFS = "wallpaper_anti_darken_prefs"
         private const val ANTI_DARKEN_ENABLED = "enabled"
+        private const val LOCK_DEPTH_PREFS = "wallpaper_lock_depth_prefs"
+        private const val LOCK_DEPTH_ENABLED = "enabled"
 
         // Accessed on the main thread. A configuration change may recreate the controller
         // while the wallpaper process still has an open URI from the original click.
@@ -103,8 +105,11 @@ class ModeWallpaperController(
     private val rgWallpaperCount: RadioGroup = activity.findViewById(R.id.rgWallpaperCount)
     private val antiDarkenRow: View = activity.findViewById(R.id.layoutAntiDarkenSwitchRow)
     private val antiDarkenSwitch: MaterialSwitch = activity.findViewById(R.id.swAntiDarken)
+    private val lockDepthRow: View = activity.findViewById(R.id.layoutLockDepthSwitchRow)
+    private val lockDepthSwitch: MaterialSwitch = activity.findViewById(R.id.swLockDepth)
 
     val antiDarkenEnabled: Boolean get() = antiDarkenSwitch.isChecked
+    val lockDepthEnabled: Boolean get() = lockDepthSwitch.isChecked
 
     private fun isActive(): Boolean = moduleActivation() == ModuleActivation.ACTIVE
 
@@ -116,7 +121,11 @@ class ModeWallpaperController(
             if (requestId != null && !finishImageSubmission(requestId)) return
             val success = intent.getBooleanExtra("success", false)
             if (success) {
-                AppToasts.show(activity, "设置成功")
+                val depthHint = intent.getStringExtra("depth_hint")
+                AppToasts.show(
+                    activity,
+                    if (!depthHint.isNullOrEmpty()) "设置成功（$depthHint）" else "设置成功"
+                )
                 if (requestId == null && intent.getStringExtra("type") == "video") {
                     clearVideoApplyCache()
                 }
@@ -136,6 +145,15 @@ class ModeWallpaperController(
         }
         antiDarkenRow.setOnClickListener {
             antiDarkenSwitch.isChecked = !antiDarkenSwitch.isChecked
+        }
+
+        val lockDepthPrefs = activity.getSharedPreferences(LOCK_DEPTH_PREFS, Context.MODE_PRIVATE)
+        lockDepthSwitch.isChecked = lockDepthPrefs.getBoolean(LOCK_DEPTH_ENABLED, false)
+        lockDepthSwitch.setOnCheckedChangeListener { _, enabled ->
+            lockDepthPrefs.edit().putBoolean(LOCK_DEPTH_ENABLED, enabled).apply()
+        }
+        lockDepthRow.setOnClickListener {
+            lockDepthSwitch.isChecked = !lockDepthSwitch.isChecked
         }
 
         val resultFilter = IntentFilter(ACTION_APPLY_RESULT)
@@ -320,6 +338,8 @@ class ModeWallpaperController(
         // 需求2：双壁纸才显示浅/深模式行（单壁纸仅走 image 路径单图）
         val dualMode = wallpaperDualSelected()
         rgMode.visibility = if (dualMode) View.VISIBLE else View.GONE
+        // 锁屏景深仅在模块激活的单壁纸图片模式可见（HyperOS 3 锁屏应用时生效）
+        lockDepthRow.visibility = if (active && !dualMode) View.VISIBLE else View.GONE
         if (!isVideoMode && (lightBitmap != null || darkBitmap != null)
             && (lastActiveMode != activeModeIsDark() || displayedInDualMode != dualMode)
         ) {
@@ -643,6 +663,9 @@ class ModeWallpaperController(
             intent.putExtra("which", which)
             intent.putExtra("mask", mask)
             if (forceImage) intent.putExtra("force_image", true)
+            if (forceImage && (which == 2 || which == 3) && lockDepthEnabled) {
+                intent.putExtra("depth_enabled", true)
+            }
             fun putUri(name: String, file: File?) {
                 if (file == null) return
                 val uri = FileProvider.getUriForFile(activity, "${activity.packageName}.fileprovider", file)

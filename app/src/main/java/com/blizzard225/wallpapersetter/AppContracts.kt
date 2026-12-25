@@ -12,4 +12,22 @@ object AppContracts {
 
     const val HOST_MODULE_VERSION = "host_module_version"
     const val HOST_TYPES_INCLUDED = "host_types_included"
+
+    const val ACTION_LOCK_POOL_ADD = "com.blizzard225.wallpapersetter.ACTION_LOCK_POOL_ADD"
+    const val ACTION_LOCK_POOL_REMOVE = "com.blizzard225.wallpapersetter.ACTION_LOCK_POOL_REMOVE"
+    const val ACTION_LOCK_POOL_CONFIG = "com.blizzard225.wallpapersetter.ACTION_LOCK_POOL_CONFIG"
+    const val ACTION_LOCK_POOL_NEXT = "com.blizzard225.wallpapersetter.ACTION_LOCK_POOL_NEXT"
+    const val ACTION_LOCK_POOL_EXTRACT = "com.blizzard225.wallpapersetter.ACTION_LOCK_POOL_EXTRACT"
+    const val ACTION_LOCK_POOL_QUERY = "com.blizzard225.wallpapersetter.ACTION_LOCK_POOL_QUERY"
+    const val ACTION_LOCK_POOL_STATE = "com.blizzard225.wallpapersetter.ACTION_LOCK_POOL_STATE"
+
+    const val DEPTH_INHERIT = 0
+    const val DEPTH_FORCE_ON = 1
+    const val DEPTH_FORCE_OFF = 2
+
+    const val SUBJECT_NONE = 0
+    const val SUBJECT_PROCESSING = 1
+    const val SUBJECT_READY = 2
+    const val SUBJECT_NO_SUBJECT = 3
+    const val SUBJECT_ERROR = 4
 }
